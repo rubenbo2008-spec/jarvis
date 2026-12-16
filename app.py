@@ -3,12 +3,15 @@ import hmac
 import streamlit as st
 from google import genai
 from google.genai import types
+from supabase import create_client
 
-MODELLO = "gemini-3.8-flash"
+# Se il primo è sovraccarico, Jarvis prova i successivi
+MODELLI = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
 CARATTERE = (
     "Sei Jarvis, l'assistente personale dell'utente. Rispondi in italiano, "
     "con tono cortese, brillante e conciso. Se non sai qualcosa, dillo. "
-    "Per ora non puoi cercare online né ricordare le conversazioni passate."
+    "Per ora non puoi cercare online. Hai una memoria: vedi i messaggi recenti "
+    "e, se l'utente inizia un messaggio con 'ricorda', viene salvato per sempre."
 )
 
 st.set_page_config(page_title="Jarvis", page_icon="🔵")
@@ -39,6 +42,28 @@ if not st.session_state.get("dentro"):
             st.error("Password errata. Riprova.")
     st.stop()
 
+# Memoria: un archivio su Supabase
+archivio, ricordi = None, []
+if "SUPABASE_URL" in st.secrets and "SUPABASE_KEY" in st.secrets:
+    try:
+        archivio = create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
+
+        def leggi(tipi, quanti):
+            righe = (
+                archivio.table("memoria").select("ruolo,testo")
+                .in_("ruolo", tipi).order("id", desc=True).limit(quanti).execute()
+            ).data
+            return righe[::-1]
+
+        ricordi = leggi(["ricordo"], 200)
+        if "messaggi" not in st.session_state:
+            st.session_state.messaggi = leggi(["user", "assistant"], 20)
+    except Exception as errore:
+        archivio = None
+        st.warning(f"La memoria non risponde: {errore}")
+else:
+    st.caption("Memoria non ancora collegata")
+
 if "messaggi" not in st.session_state:
     st.session_state.messaggi = []
 
@@ -64,16 +89,31 @@ if domanda:
         try:
             with st.spinner("Sto elaborando..."):
                 client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
-                risposta = client.models.generate_content(
-                    model=MODELLO,
-                    contents=contenuti,
-                    config=types.GenerateContentConfig(system_instruction=CARATTERE),
+                configurazione = types.GenerateContentConfig(
+                    system_instruction=CARATTERE
+                    + "\nCose da ricordare:\n"
+                    + "\n".join(r["testo"] for r in ricordi)
                 )
+                for modello in MODELLI:
+                    try:
+                        risposta = client.models.generate_content(
+                            model=modello, contents=contenuti, config=configurazione
+                        )
+                        break
+                    except Exception as errore:
+                        occupato = getattr(errore, "code", None) in (429, 500, 503)
+                        if not occupato or modello == MODELLI[-1]:
+                            raise
             testo = risposta.text or "Non ho una risposta. Prova a riformulare."
             st.markdown(testo)
             st.session_state.messaggi += [
                 {"ruolo": "user", "testo": domanda},
                 {"ruolo": "assistant", "testo": testo},
             ]
+            nuove = st.session_state.messaggi[-2:]
+            if domanda.lower().startswith("ricorda"):
+                nuove = nuove + [{"ruolo": "ricordo", "testo": domanda}]
+            if archivio:
+                archivio.table("memoria").insert(nuove).execute()
         except Exception as errore:
-            st.error(f"Il cervello non risponde. Copia questo messaggio a chi ti aiuta: {errore}")
+            st.error(f"Qualcosa non ha funzionato. Copia questo messaggio a chi ti aiuta: {errore}")
